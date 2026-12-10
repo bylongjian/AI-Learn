@@ -1,3 +1,8 @@
+/**
+ * 图标资源表。
+ * 构建时把 SVG 转成 URL，按“名称-色调”索引；新增图标需要同时加文件与映射。
+ */
+
 import userAvatar from "../assets/icons/user-avatar.svg"
 import homemuted from "../assets/icons/home-muted.svg"
 import homebrand from "../assets/icons/home-brand.svg"

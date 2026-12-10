@@ -1,3 +1,8 @@
+/**
+ * 答题页：一次展示一道题，提交后显示答案与讲解。
+ * 进度和作答记录都写回 learningStore；离开页面再回来会从上次位置继续。
+ */
+
 import { useRef, useState } from 'react'
 import Taro, { useRouter } from '@tarojs/taro'
 import { Text, View } from '@tarojs/components'
@@ -9,17 +14,21 @@ import { learningStore, useLearningStore } from '../../storage'
 import QuestionReferences from '../../components/QuestionReferences'
 import GenerationNotice from '../../components/GenerationNotice'
 
+// 通过路由参数 id 找本机会话；找不到说明记录被清理或链接失效。
 export default function QuizPage() {
   const { params } = useRouter(); const { saved, storageFailed } = useLearningStore()
   const session = saved.sessions.find(s => s.quiz.quiz_id === params.id)
   const [selected, setSelected] = useState<OptionKey[]>([]); const [exitOpen, setExitOpen] = useState(false)
+  // 每题开始计时，提交时算出 duration_ms；切题时重置。
   const started = useRef(Date.now())
   if (!session) return <AppShell><Empty title='还没有学习关卡' copy='先输入一个主题，开始你的第一轮学习。' /></AppShell>
   const q = session.quiz.questions[session.current_index]; const record = getAnswerRecord(session, q.id); const stats = getStats(session)
+  // 提交失败（重复提交/未选）用 toast 提示，不改变页面状态。
   function submit() {
     try { learningStore.saveSession(submitAnswer(session!, selected, Math.max(0, Date.now() - started.current))) }
     catch (error) { void Taro.showToast({ title: (error as Error).message, icon: 'none' }) }
   }
+  // 最后一题跳报告页；用 redirectTo 替换当前页，避免返回时又回到已完成的题。
   function next() {
     setSelected([]); started.current = Date.now()
     const updated = advanceSession(session!); learningStore.saveSession(updated)
@@ -32,6 +41,7 @@ export default function QuizPage() {
     <View className='progress-track'><View className='progress-value' style={{ width: `${stats.answered / stats.total * 100}%` }} /></View>
     <View className='question-meta'><Text>第 {session.current_index + 1} / {stats.total} 题 · {{ single: '单选题', multiple: '多选题', judge: '判断题' }[q.type]}</Text>{q.type === 'multiple' && !record && <Text>可选择多个答案</Text>}</View>
     <View className='question-stem'>{q.stem}</View><View className='answer-options'>{q.options.map(option => {
+      // 已提交时以记录为准显示对错；未提交时只显示用户当前选择。
       const picked = (record?.selected_answers || selected).includes(option.key)
       const correct = !!record && q.answer.includes(option.key)
       const wrong = !!record && picked && !correct

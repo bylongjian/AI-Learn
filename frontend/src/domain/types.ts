@@ -1,3 +1,8 @@
+/**
+ * 业务数据类型（与后端模型对应）。
+ * 这里是纯类型，运行时校验在 learning.ts / cloud.ts / knowledge.ts 中完成。
+ */
+
 export type OptionKey = 'A' | 'B' | 'C' | 'D'
 export interface Option { key: OptionKey; text: string }
 export interface Question {
@@ -52,6 +57,8 @@ export interface Report {
   advice: string[]
   share_quote: string
 }
+// 一次学习会话：题库 + 当前进度 + 作答记录 + 报告状态。
+// current_index 指向当前题；records 只保存已提交的题。
 export interface Session {
   quiz: Quiz
   created_at: string
@@ -62,4 +69,5 @@ export interface Session {
   report_status: 'none' | 'pending' | 'failed' | 'ready'
   report?: Report
 }
+// 本地存储的完整快照；version 用于以后结构升级时识别旧数据。
 export interface SavedState { version: 1; draft: string; sessions: Session[] }

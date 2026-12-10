@@ -1,8 +1,14 @@
+/**
+ * 小程序文件选择器。
+ * 从微信聊天记录选择文件，限定 PDF/DOCX/MD/TXT；用户取消不当作错误。
+ */
+
 import Taro from '@tarojs/taro'
 import { Btn } from './common'
 import type { SelectedFile } from '../domain/knowledge'
 
 export interface DocumentPickerProps { disabled: boolean; onSelect(file: SelectedFile): void; onError(message: string): void }
+// chooseMessageFile 的取消也走 reject，需要按 errMsg 区分“取消”和“失败”。
 export default function DocumentPicker({ disabled, onSelect, onError }: DocumentPickerProps) {
   async function choose() {
     try {

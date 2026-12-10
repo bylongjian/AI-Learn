@@ -1,13 +1,20 @@
+/**
+ * 单题的参考来源展示。
+ * 只展示与该题关联的来源；文档来源显示页码/片段，网页来源可复制链接。
+ */
+
 import { useState } from 'react'
 import Taro from '@tarojs/taro'
 import { Text, View } from '@tarojs/components'
 import type { Quiz } from '../domain/types'
 import { Btn } from './common'
 
+// 没有引用时按生成模式给出不同说明，明确“模型兜底”与“未保存来源”的区别。
 export default function QuestionReferences({ quiz, questionId }: { quiz: Quiz; questionId: string }) {
   const [expanded, setExpanded] = useState(false)
   const reference = quiz.reference
   if (!reference) return <View className='reference-empty'>{quiz.generation?.mode === 'model_fallback' ? '模型生成，未依据文档或联网资料核实' : '本次记录未保存参考来源'}</View>
+  // 从题库的题目-来源关联里找到当前题，再按 id 过滤出要展示的来源。
   const ids = reference.question_sources.find(item => item.question_id === questionId)?.source_ids || []
   const sources = reference.sources.filter(source => ids.includes(source.id))
   async function copy(url: string) {

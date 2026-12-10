@@ -1,3 +1,9 @@
+/**
+ * 学习报告页。
+ * 报告可能来自本机缓存，也可能需要云端生成；页面用 phase 控制加载/失败/就绪三态，
+ * 并用 token + scope 防止切页/切账号后旧请求写入错误账号。
+ */
+
 import { useEffect, useRef, useState } from 'react'
 import { useDidHide, useRouter } from '@tarojs/taro'
 import { Text, View } from '@tarojs/components'
@@ -12,21 +18,25 @@ import { useAuthStore } from '../../auth'
 import { sessionAccess } from '../../services/sessions'
 import { learningStore, useLearningStore } from '../../storage'
 
+// from 决定返回按钮去向：library / index / profile。
 export default function ReportPage() {
   const { params } = useRouter(); const { saved } = useLearningStore()
   const auth = useAuthStore()
   const session = saved.sessions.find(s => s.quiz.quiz_id === params.id)
   const from = params.from === 'library' ? 'library' : params.from === 'index' ? 'index' : 'profile'
   const backLabel = `返回${from === 'library' ? '题库' : from === 'index' ? '闯关' : '我的'}`
+  // 本机已有报告就直接展示，避免每次进页面都重新请求。
   const [phase, setPhase] = useState<'loading' | 'failed' | 'ready'>(session?.report ? 'ready' : 'loading')
   const [error, setError] = useState(''); const [review, setReview] = useState(false); const [more, setMore] = useState(false)
   const token = useRef(0); const pending = useRef<{ cancel(): void } | null>(null)
   const activeScope = useRef(learningStore.getScope())
+  // 取消生成；如果会话仍未完成报告，标记 failed 让用户下次可以重试。
   function stop() {
     token.current++; pending.current?.cancel(); pending.current = null
     const current = learningStore.findSession(params.id)
     if (activeScope.current === learningStore.getScope() && current?.status === 'completed' && !current.report) learningStore.saveSession({ ...current, report_status: 'failed' }, activeScope.current)
   }
+  // 生成前确保登录态；scope 变化或代次变化都会放弃结果。
   async function generate() {
     const current = learningStore.findSession(params.id)
     if (pending.current) return
@@ -39,6 +49,7 @@ export default function ReportPage() {
       await authStore.ensureSession()
       if (attempt !== token.current) return
       if (scope !== learningStore.getScope()) throw new Error('登录已失效或账号已切换，作答仍保留在原账号。请重新登录后重试。')
+      // sessionAccess 负责本地优先、云端补齐和报告持久化；这里只等结果。
       const request = sessionAccess.report(params.id || '', scope); pending.current = request
       await request.promise
       if (attempt !== token.current) return
@@ -51,6 +62,7 @@ export default function ReportPage() {
     } finally { if (attempt === token.current) pending.current = null }
   }
   useEffect(() => { void generate(); return stop }, [params.id, auth.user?.id])
+  // 页面隐藏（切后台/跳走）时停止等待，避免回来后看到过期的加载态。
   useDidHide(() => { if (phase === 'loading') { stop(); setPhase('failed') } })
   function back() { stop(); void goRoot(from) }
   if (!session || session.status !== 'completed') return <AppShell onBack={back} backLabel={backLabel}>{phase === 'loading' ? <Loading report onCancel={back} cancelLabel={backLabel} /> : auth.user && !session ? <Failure report readOnly detail='云端学习记录' error={error} onRetry={generate} onCancel={back} cancelLabel={backLabel} /> : <Empty title='还没有学习报告' copy='完成一轮闯关，就能看到知识总结。' action='开始学习' />}</AppShell>

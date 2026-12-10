@@ -1,3 +1,8 @@
+/**
+ * 会话访问编排：本地优先、云端补齐、报告按需生成。
+ * 每个操作都带 scope 检查，账号切换或用户取消后不再写入任何结果。
+ */
+
 import { cloudDetailToSession } from '../domain/cloud.ts'
 import { attachReport } from '../domain/learning.ts'
 import type { CloudDetail } from '../domain/cloud'
@@ -9,7 +14,9 @@ interface Api {
   getQuizDetail(id: string, expectedUserId: string): Pending<CloudDetail>
   generateReport(session: Session, expectedUserId: string | null): Pending<Report>
 }
+// store 是本地学习记录，api 提供云端详情与报告生成。
 export function createSessionAccess(store: Store, api: Api, onReportSaved: (userId: string) => void = () => {}) {
+  // 把“取消”和“scope 变化”统一成 check()，每个 await 之后都调用一次。
   function operation(scope: string, run: (check: () => void, track: (request: { cancel(): void }) => void) => Promise<Session>): Pending<Session> {
     let canceled = false; let active: { cancel(): void } | undefined
     const check = () => {
@@ -18,6 +25,7 @@ export function createSessionAccess(store: Store, api: Api, onReportSaved: (user
     }
     return { promise: run(check, request => { active = request }), cancel() { canceled = true; active?.cancel() } }
   }
+  // 本地已有报告/进度时直接返回；requireCloud 用于报告页强制拿云端权威数据。
   function read(quizId: string, scope: string, requireCloud = false): Pending<Session> {
     return operation(scope, async (check, track) => {
       check(); const local = store.findSession(quizId)
@@ -32,6 +40,7 @@ export function createSessionAccess(store: Store, api: Api, onReportSaved: (user
   }
   return {
     read,
+    // 报告流程：先读会话 -> 已完成才生成 -> 挂报告 -> 保存本地 -> 通知刷新。
     report(quizId: string, scope: string): Pending<Session> {
       return operation(scope, async (check, track) => {
         check(); const reading = read(quizId, scope, true); track(reading)

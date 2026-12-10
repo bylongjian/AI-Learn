@@ -1,3 +1,10 @@
+"""FastAPI 应用装配入口。
+
+create_app 负责把配置、数据库、模型、检索、文档服务和路由组装起来；
+依赖通过参数注入，测试可以替换模型、身份服务和仓储，不触碰真实外部服务。
+lifespan 统一管理启动/关闭顺序：先启动后台维护任务，关闭时再逐个释放资源。
+"""
+
 from contextlib import asynccontextmanager
 from weakref import WeakValueDictionary
 
@@ -26,8 +33,12 @@ from app.routes.knowledge import router as knowledge_router
 from app.services.rag import RagService
 
 
+# 所有外部依赖都允许注入：默认值用于生产装配，测试传入假实现即可离线运行。
 def create_app(settings: Settings | None = None, provider: Provider | None = None, *, identity_provider=None, repository=None, knowledge_service=None, documents_service=None) -> FastAPI:
+    """创建应用实例，并把可替换的依赖组装到 app.state。"""
+
     settings = settings if settings is not None else Settings()
+    # 只关闭“自己创建”的资源；外部注入的对象由调用方负责生命周期。
     owned_provider = DeepSeekProvider(settings) if provider is None else None
     database = Database(settings) if repository is None else repository.database
     owned_identity = WechatIdentityProvider(settings) if identity_provider is None else None
@@ -35,6 +46,8 @@ def create_app(settings: Settings | None = None, provider: Provider | None = Non
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        """应用生命周期：启动文档维护任务，关闭时按相反顺序释放资源。"""
+
         try:
             if documents_service is None:
                 documents.start()
@@ -53,6 +66,7 @@ def create_app(settings: Settings | None = None, provider: Provider | None = Non
                     if owned_provider is not None:
                         await owned_provider.aclose()
 
+    # 这些对象挂在 app.state 上，路由通过 request.app.state 取用，避免全局单例。
     app = FastAPI(title="学习咩 API", version="0.1.0", lifespan=lifespan)
     guard = ContentGuard(settings.blocked_terms)
     generator = ReliableGenerator(provider if provider is not None else owned_provider, settings, guard)
@@ -63,9 +77,12 @@ def create_app(settings: Settings | None = None, provider: Provider | None = Non
     app.state.database = database
     app.state.user_repository = repository if repository is not None else UserRepository(database)
     app.state.identity_provider = identity_provider if identity_provider is not None else owned_identity
+    # 报告生成的进程内互斥锁；用弱引用字典，请求结束后锁对象可被回收。
     app.state.report_locks = WeakValueDictionary()
     app.state.documents = documents
 
+
+    # 异常处理统一输出 {code, message, data}；TopicClarification 额外带领域选项。
     @app.exception_handler(TopicClarification)
     async def clarification_handler(request: Request, exc: TopicClarification):
         return JSONResponse(status_code=409, content={"code": exc.code, "message": exc.message, "data": {"options": exc.options}})
@@ -88,6 +105,7 @@ def create_app(settings: Settings | None = None, provider: Provider | None = Non
     app.include_router(knowledge_router)
     if settings.dev_login_enabled and settings.app_env == "development":
         app.include_router(dev_router)
+    # 中间件按添加顺序的逆序执行：CORS 在最外层，先处理预检和响应头。
     app.add_middleware(RequestGuardMiddleware, settings=settings)
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins,
                        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], allow_headers=["content-type", "authorization"],

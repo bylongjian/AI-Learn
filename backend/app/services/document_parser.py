@@ -1,4 +1,9 @@
-"""Extract plain text in an interruptible process; never load a vector database here."""
+"""文档解析与切片。
+
+解析 PDF/DOCX 可能非常慢甚至卡死，所以放在独立子进程里跑，
+主进程只负责超时控制和结果收集；子进程退出后临时文件由主进程清理。
+"""
+
 import asyncio
 from dataclasses import asdict, dataclass
 import json
@@ -10,25 +15,33 @@ from zipfile import BadZipFile
 
 
 class DocumentParseError(Exception):
+    """可展示给用户的解析错误（文件损坏、加密、没有文字等）。"""
+
     pass
 
 
 @dataclass
 class DocumentChunk:
+    """一个文本片段及其序号、页码；页码只对 PDF 有意义。"""
+
     text: str
     index: int
     page: int | None = None
 
 
 def extract(path, chunk_size, overlap):
+    """把文件读成纯文本并按语义分隔符切片。"""
+
     import docx2txt
     from pypdf import PdfReader
     from langchain_text_splitters import RecursiveCharacterTextSplitter
 
+    # 分隔符从粗到细：段落 -> 换行 -> 中英文句末 -> 逗号/空格，尽量不切断句子。
     splitter = RecursiveCharacterTextSplitter(chunk_size=chunk_size, chunk_overlap=overlap,
         separators=["\n\n", "\n", "。", "！", "？", ". ", "，", " ", ""])
     if path.suffix == '.pdf':
         reader = PdfReader(path)
+        # 加密 PDF 无法提取文字；明确提示用户，而不是返回空题。
         if reader.is_encrypted:
             raise DocumentParseError("请上传无需密码且可复制文字的 PDF")
         pages = [(page.extract_text() or '', i + 1) for i, page in enumerate(reader.pages)]
@@ -47,9 +60,12 @@ def extract(path, chunk_size, overlap):
 
 
 async def parse_upload(path: Path, *, chunk_size: int, overlap: int, timeout: float):
+    """在子进程中解析文档，超时则终止进程并清理临时文件。"""
+
     output = path.with_suffix('.chunks.jsonl')
     process = None
     try:
+        # 子进程崩溃/卡死不会拖垮 API；Windows 下隐藏控制台窗口。
         process = await asyncio.create_subprocess_exec(sys.executable, '-m', 'app.services.document_parser',
             str(path), str(output), str(chunk_size), str(overlap),
             cwd=Path(__file__).resolve().parents[2],
@@ -60,6 +76,7 @@ async def parse_upload(path: Path, *, chunk_size: int, overlap: int, timeout: fl
             raise DocumentParseError(stdout.decode('utf-8').strip() or '文档无法解析，请上传未损坏且可复制文字的文件')
         return [DocumentChunk(**json.loads(line)) for line in output.read_text(encoding='utf-8').splitlines()]
     finally:
+        # 超时或异常时确保子进程被终止；wait() 回收资源，避免僵尸进程。
         if process is not None and process.returncode is None:
             process.terminate()
             await process.wait()
@@ -67,6 +84,7 @@ async def parse_upload(path: Path, *, chunk_size: int, overlap: int, timeout: fl
         output.unlink(missing_ok=True)
 
 
+# 子进程入口：成功时把片段写成 JSONL，失败时把可读原因写到 stdout 供父进程展示。
 if __name__ == '__main__':
     from pypdf.errors import PdfReadError
     source, target = Path(sys.argv[1]), Path(sys.argv[2])

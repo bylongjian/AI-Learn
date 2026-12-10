@@ -1,3 +1,9 @@
+/**
+ * 云端题库/报告的校验与合并。
+ * 云端只保存“已生成的题库”和“已完成的报告”，中途进度只在本机；
+ * 因此同一 quiz_id 可能既有云端记录又有本机进度，需要按状态合并。
+ */
+
 import { attachReport, createSession, getStats, isCorrect, isQuiz } from './learning.ts'
 import type { AnswerRecord, Quiz, Report, Session } from './types'
 
@@ -15,6 +21,7 @@ const id = (value: unknown): value is string => typeof value === 'string' && !!v
 const date = (value: unknown): value is string => typeof value === 'string' && /^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(value) && Number.isFinite(Date.parse(value))
 const invalid = () => new Error('云端学习记录格式不正确，请重试。')
 
+// 列表校验：分页边界、状态与正确率必须自洽，quiz_id 不能重复。
 export function validateHistoryPage(value: unknown): HistoryPage {
   if (!object(value) || !Array.isArray(value.items) || !count(value.total) || !count(value.page) || value.page < 1 || !count(value.page_size) || value.page_size < 1 || value.page_size > 50 || value.items.length > value.page_size || value.items.length > value.total || !object(value.totals)) throw invalid()
   const totals = value.totals
@@ -31,6 +38,8 @@ export function validateHistoryPage(value: unknown): HistoryPage {
 }
 
 /** Cloud only persists generated quizzes and finished reports; partial progress belongs to this device. */
+// 把云端详情还原成本地会话：有报告就恢复成已完成，无报告就保留本机进度。
+// 若本机已有同一题库，优先保留本机的续答位置，只用云端补全 citation 等新字段。
 export function cloudDetailToSession(value: unknown, local?: Session): Session {
   if (!object(value) || !isQuiz(value.quiz) || !date(value.created_at) || !Array.isArray(value.answer_records) || !(value.report === null || object(value.report))) throw invalid()
   const quiz = value.quiz
@@ -56,12 +65,14 @@ export function cloudDetailToSession(value: unknown, local?: Session): Session {
   return { ...attachReport(session, value.report as Report), updated_at: value.created_at }
 }
 
+// 详情校验复用“转会话”逻辑，再核对 quiz_id 与请求一致。
 export function validateCloudDetail(value: unknown, expectedQuizId: string): CloudDetail {
   const session = cloudDetailToSession(value)
   if (session.quiz.quiz_id !== expectedQuizId) throw invalid()
   return value as CloudDetail
 }
 
+// 本机会话转成列表行；未完成的记录 correct_count/accuracy 为 null。
 export function localHistoryItem(session: Session): HistoryItem {
   const stats = getStats(session); const completed = session.status === 'completed'
   return { quiz_id: session.quiz.quiz_id, title: session.quiz.title, question_count: stats.total,

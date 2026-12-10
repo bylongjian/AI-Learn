@@ -1,3 +1,9 @@
+/**
+ * 首页：输入主题/正文，生成学习关卡。
+ * 包含四种界面状态：输入、生成中、领域澄清、失败；
+ * 生成请求用 generation 计数器和 cancel 回调处理“用户取消/切页/切账号”后的过期响应。
+ */
+
 import { useEffect, useRef, useState } from 'react'
 import Taro, { useDidHide, useDidShow } from '@tarojs/taro'
 import { Text, Textarea, View } from '@tarojs/components'
@@ -13,6 +19,7 @@ import { HistoryFeedback, ReportRows } from '../../components/HistoryList'
 import { combineHistory } from '../../history/store'
 import { ApiError, TopicClarificationError, type TopicOption } from '../../services/api'
 
+// 最近报告同时合并云端与本机数据；未登录时只看本机。
 export default function Index() {
   const { saved } = useLearningStore()
   const auth = useAuthStore(); const user = auth.user
@@ -23,13 +30,16 @@ export default function Index() {
   const [topicContext, setTopicContext] = useState<string | undefined>()
   const [error, setError] = useState('')
   const [errorCode, setErrorCode] = useState<number | undefined>()
+  // generation 是请求代次：每次取消/重新生成都 +1，旧响应回来会被忽略。
   const generation = useRef(0); const cancelRequest = useRef<() => void>(() => {})
+  // 取消时递增代次并中止网络请求，同时清空领域选项，回到输入态。
   function cancel() { generation.current++; cancelRequest.current(); setOptions([]); setTopicContext(undefined); setPhase('input') }
   function changeDraft(value: string) { cancel(); learningStore.setDraft(value); setError(Array.from(value).length > 2000 ? validateTopic(value) : '') }
   useEffect(() => () => { generation.current++; cancelRequest.current() }, [])
   useDidHide(cancel)
   useDidShow(() => { if (authStore.credentials()) void authStore.refreshProfile() })
   useEffect(() => { cancel() }, [user?.id])
+  // context 是用户选中的领域（label：description），会作为 topic_context 再次请求。
   async function generate(context?: string) {
     const validation = validateTopic(saved.draft)
     if (validation) { setError(validation); return }
@@ -38,6 +48,7 @@ export default function Index() {
     setTopicContext(context); setOptions([])
     const token = ++generation.current; setPhase('loading'); setError(''); setErrorCode(undefined)
     try {
+      // 登录续期可能改变 scope；scope 变了说明账号已切换，不能继续用旧草稿出题。
       const scope = await prepareLearningScope(authStore, learningStore)
       if (token !== generation.current) return
       if (scope !== learningStore.getScope()) throw new Error('账号已切换，学习主题仍保留在原账号。请重新打开后重试。')
@@ -50,6 +61,7 @@ export default function Index() {
       await Taro.navigateTo({ url: `/pages/quiz/index?id=${encodeURIComponent(quiz.quiz_id)}` })
     } catch (failure) {
       if (token !== generation.current) return
+      // 40902 不是失败：展示领域选项，让用户选一个更具体的方向。
       if (failure instanceof TopicClarificationError) { setOptions(failure.options); setPhase('clarification'); return }
       setErrorCode(failure instanceof ApiError ? failure.code : undefined)
       setError(failure instanceof Error ? failure.message : '生成失败，请稍后重试。'); setPhase('failed')

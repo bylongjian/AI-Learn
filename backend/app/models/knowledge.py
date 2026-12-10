@@ -1,4 +1,10 @@
-"""Evidence shared by acquisition, generation, and later quiz history."""
+"""资料与依据模型。
+
+collector、审核器、题库引用和前端展示都复用这里的结构。
+核心约束是：来源必须有真实出处（网页 URL / 用户正文 / 文档片段），
+并且“已就绪、需澄清、资料不足”三种状态不能互相矛盾。
+"""
+
 from datetime import date, datetime, timezone
 from typing import Literal
 from urllib.parse import urlsplit
@@ -9,6 +15,8 @@ from app.models.base import StrictModel, Text
 
 
 class KnowledgeSource(StrictModel):
+    """一条可引用的资料片段，id 固定为 s1..s5。"""
+
     id: str = Field(pattern=r"^s[1-5]$")
     kind: Literal["web", "user_text", "document"]
     title: str = Field(min_length=1, max_length=300)
@@ -19,6 +27,7 @@ class KnowledgeSource(StrictModel):
     chunk_id: str | None = None
     page: int | None = Field(default=None,ge=1)
 
+    # 文档专属字段为空时不输出，保持网页/用户正文的 JSON 简洁。
     @model_serializer(mode='wrap')
     def serialize_source(self,handler):
         result = handler(self)
@@ -27,6 +36,7 @@ class KnowledgeSource(StrictModel):
                 result.pop(key)
         return result
 
+    # 发布日期允许“只有日期”或完整 ISO 时间，但必须是可解析的真实时间。
     @field_validator("published_at")
     @classmethod
     def known_date(cls, value):
@@ -37,6 +47,10 @@ class KnowledgeSource(StrictModel):
                 datetime.fromisoformat(value.replace("Z", "+00:00"))
         return value
 
+    # 不同来源类型允许的字段不同：
+    # - 网页必须有公开 URL，且不能带账号密码；
+    # - 用户正文和文档不能伪造 URL/发布日期；
+    # - 文档必须带真实 doc_id/chunk_id，才能回溯到具体片段。
     @model_validator(mode="after")
     def source_kind(self):
         if self.kind in {"user_text","document"} and (self.url is not None or self.published_at is not None):
@@ -82,6 +96,8 @@ def check_sources(sources):
 
 
 class PreparedKnowledge(StrictModel):
+    """资料准备结果：ready 可直接出题，clarification 需用户选领域，insufficient 需补充。"""
+
     status: Literal["ready", "clarification", "insufficient"]
     topic: Text
     retrieved_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -90,6 +106,8 @@ class PreparedKnowledge(StrictModel):
 
     @model_validator(mode="after")
     def consistent_state(self):
+        """校验状态与字段的一致性：ready 必须无待选项，clarification 必须有 2-4 个选项。"""
+
         identifiers = check_sources(self.sources)
         if self.status == "ready" and (not identifiers or self.options):
             raise ValueError("Ready state needs evidence and no unresolved options")
@@ -104,6 +122,8 @@ class PreparedKnowledge(StrictModel):
 
 
 class QuizReference(StrictModel):
+    """随题库一起保存的引用快照，保证以后回看时来源不丢失。"""
+
     topic: Text
     retrieved_at: str
     sources: list[KnowledgeSource] = Field(min_length=1, max_length=5)
@@ -112,6 +132,7 @@ class QuizReference(StrictModel):
     @field_validator("retrieved_at")
     @classmethod
     def aware_time(cls, value):
+        """资料获取时间必须带时区，避免跨时区展示时产生歧义。"""
         if datetime.fromisoformat(value.replace("Z", "+00:00")).utcoffset() is None:
             raise ValueError("Retrieval time must include timezone")
         return value
@@ -126,6 +147,7 @@ class QuizReference(StrictModel):
         return self
 
 
+# 审核器对每个采用来源的判断：是否直接来源、独立出处是谁。
 class SourceReview(StrictModel):
     source_id: str
     primary: bool
@@ -137,6 +159,7 @@ class InputAssessment(StrictModel):
     needs_external_verification: bool
 
 
+# 审核模型的输出，字段与 ASSESSMENT_PROMPT 中的要求一一对应。
 class KnowledgeDecision(StrictModel):
     status: Literal["ready", "clarification", "insufficient"]
     reason: str = Field(default="", max_length=300, description="简要说明材料为何足够、需要确认领域或仍然不足；只解释实际资料中的依据。")
@@ -160,5 +183,6 @@ class QuestionReview(StrictModel):
     evidence: list[EvidenceQuote] = Field(max_length=5)
 
 
+# 逐题依据审核结果；evidence 中的 quote 必须是原文连续子串。
 class EvidenceReview(StrictModel):
     questions: list[QuestionReview] = Field(min_length=3, max_length=5)

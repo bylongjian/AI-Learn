@@ -1,3 +1,8 @@
+/**
+ * 我的知识库：上传文档、查看处理状态、从文档开始闯关。
+ * 页面可见时才轮询；上传/删除是串行操作；生成题目时同样用 revision 丢弃过期响应。
+ */
+
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import Taro, { useDidHide, useDidShow } from '@tarojs/taro'
 import { Input, Text, View } from '@tarojs/components'
@@ -15,14 +20,17 @@ import { historyStore } from '../../history'
 import { TopicClarificationError, type TopicOption } from '../../services/api'
 import './index.css'
 
+// library 是页面级单例 store：负责列表、轮询、上传/删除和错误状态。
 export default function KnowledgePage() {
   const auth = useAuthStore()
+  // 用户 id 运行时动态读取，账号切换后旧请求结果会被 store 丢弃。
   const library = useMemo(() => createKnowledgeLibrary(api, () => authStore.credentials()?.userId || null), [])
   const snapshot = useSyncExternalStore(library.subscribe, library.getSnapshot)
   const [topics, setTopics] = useState<Record<string, string>>({})
   const [error, setError] = useState(''), [generating, setGenerating] = useState('')
   const [options, setOptions] = useState<TopicOption[]>([]), [selectedDoc, setSelectedDoc] = useState('')
   const revision = useRef(0), visible = useRef(false), cancel = useRef<() => void>(() => {})
+  // 取消生成：递增 revision 并中止请求，清空领域选项与生成中文案。
   function stop() { revision.current++; cancel.current(); setGenerating(''); setOptions([]) }
   useDidShow(() => { visible.current = true; void library.show() })
   useDidHide(() => { visible.current = false; library.hide(); stop() })
@@ -36,6 +44,7 @@ export default function KnowledgePage() {
     }
   }, [snapshot.items, selectedDoc])
   useEffect(() => () => { library.hide(); revision.current++; cancel.current() }, [])
+  // 文档出题必须登录；默认用文件名（去掉扩展名）作为主题，用户可修改。
   async function generate(docId: string, context?: string) {
     const doc = snapshot.items.find(item => item.doc_id === docId)
     if (!doc || doc.status !== 'ready') {
@@ -58,6 +67,7 @@ export default function KnowledgePage() {
       await Taro.navigateTo({ url: `/pages/quiz/index?id=${encodeURIComponent(quiz.quiz_id)}` })
     } catch (failure) {
       if (attempt !== revision.current) return
+      // 领域有歧义时展示可选领域，选中后用 context 重新生成。
       if (failure instanceof TopicClarificationError) setOptions(failure.options)
       else setError(failure instanceof Error ? failure.message : '生成失败，请稍后重试。')
     } finally { if (attempt === revision.current) setGenerating('') }

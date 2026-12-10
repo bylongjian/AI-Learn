@@ -1,4 +1,10 @@
-"""Document-first acquisition. Only known acquisition failures enable model fallback."""
+"""文档优先的 RAG 准备流程。
+
+先检索用户选中的私有文档；文档不足以出题时，再联网补充公开资料。
+降级是分级的：只有已知的检索/资料不足才允许降级，
+未知异常继续向上抛，避免把真正的 bug 伪装成“资料不够”。
+"""
+
 import asyncio
 from dataclasses import dataclass
 from datetime import date
@@ -20,6 +26,7 @@ from app.models.knowledge import KnowledgeSource,PreparedKnowledge
 from app.services.search import KnowledgeService,SourceCollector,build_tavily_tools,resolve_addresses
 from app.services.vectors import RetrievalUnavailable
 
+# 降级给用户看的固定文案；原因码与文案一一对应，前端也按这些键展示。
 FALLBACK_MESSAGE = '模型生成，未依据文档或联网资料核实'
 REASONS = {
     'document_insufficient':'文档资料不足，已尝试联网补充',
@@ -30,13 +37,19 @@ REASONS = {
 }
 
 
+# 一次 RAG 准备的结果：资料（可能为空）+ 本次出题依据说明。
 @dataclass
 class RagPreparation:
+    """RAG 准备结果；knowledge 为 None 表示只能走模型兜底。"""
+
     knowledge: PreparedKnowledge | None
     generation: QuizGeneration
 
 
 def generation_info(doc,knowledge=None,reason=None):
+    """根据实际来源类型和降级原因，生成前端展示的“出题依据”。"""
+
+    # 来源类型决定模式：仅文档 / 文档+联网 / 仅联网 / 模型兜底。
     if knowledge is None:
         mode,message = 'model_fallback',FALLBACK_MESSAGE
     else:
@@ -49,11 +62,15 @@ def generation_info(doc,knowledge=None,reason=None):
 
 
 class RagService:
+    """编排“检索私有文档 -> 不足则联网 -> 审核”的流程。"""
+
     def __init__(self,settings,generator,vectors,*,model):
         self.settings,self.generator,self.vectors,self.model = settings,generator,vectors,model
         self.assessor = KnowledgeService(settings,generator,model=model)
 
     async def prepare(self,request,doc):
+        """带总超时的入口；已知失败降级，未知失败继续抛。"""
+
         try:
             async with asyncio.timeout(self.settings.knowledge_timeout_seconds):
                 return await self._prepare(request,doc)
@@ -67,10 +84,13 @@ class RagService:
             return RagPreparation(None,generation_info(doc,reason='web_insufficient' if exc.code==42203 else 'web_unavailable'))
 
     async def _prepare(self,request,doc):
+        """先查文档，再按需联网；任何阶段都保留已获得的资料。"""
+
         topic = ' '.join(part for part in (request.user_input,request.topic_context) if part)
         collector = SourceCollector(self.settings.knowledge_max_context_chars,resolve_addresses,query=topic)
         variables = {**request.model_dump(),'topic_context':request.topic_context or '', 'today':date.today().isoformat()}
         calls = 0
+        # 文档检索与联网工具共享同一个调用预算，防止降级后无限补查。
         def reserve():
             nonlocal calls
             if calls >= self.settings.knowledge_max_tool_calls:
@@ -78,11 +98,11 @@ class RagService:
             calls += 1
 
         async def search_document(query: str):
-            """Search only the authorized user's selected private document."""
+            """只检索授权用户选中的这份私有文档，片段带 doc_id/chunk_id 便于引用回溯。"""
             reserve()
             chunks = await self.vectors.search(doc,query)
+            # 二次检索说明上一批私有片段不够用：丢掉旧文档片段，保留已获得的网页资料。
             if calls > 1:
-                # A new query replaces insufficient private candidates, retaining obtained web sources.
                 collector.sources = [source.model_copy(update={'id':f's{index+1}'}) for index,source in enumerate(
                     source for source in collector.sources if source.kind=='web')]
             limit = 5 if calls == 1 else min(3,5-len(collector.sources))
@@ -100,6 +120,7 @@ class RagService:
         private_tool = StructuredTool.from_function(coroutine=search_document,name='search_knowledge_base')
         reason = 'document_insufficient'
         try:
+            # 文档检索单独限时，避免向量库卡住把整个出题请求拖到超时。
             async with asyncio.timeout(min(self.settings.kb_retrieval_timeout_seconds,self.settings.knowledge_timeout_seconds)):
                 await private_tool.ainvoke({'query':topic})
                 prepared = await self.assessor._assess(request,collector,variables,False)
@@ -111,23 +132,26 @@ class RagService:
             if exc.code not in {42203,50304,50302}:
                 raise
             reason = 'document_unavailable'
-        # Leave room for two independent public sources after private material proved insufficient.
+        # 文档不足时只保留前 3 条私有来源，给联网补充的至少 2 条公开来源留位置。
         collector.sources = collector.sources[:3]
         if not self.settings.enable_web_search or not self.settings.tavily_api_key or not self.settings.tavily_api_key.get_secret_value().strip():
             return RagPreparation(None,generation_info(doc,reason='web_unavailable'))
         if self.model is None:
             raise AppError(50301,'AI 服务尚未配置，请联系服务维护者',503)
 
+        # 降级到联网后仍可重试文档；失败只返回提示，不取消并行的联网调用。
         async def retry_document(query: str):
             try:
                 return await search_document(query)
             except RetrievalUnavailable:
                 return '文档检索暂时不可用，请继续使用联网资料。'
 
+        # 公开搜索工具的查询由服务固定为学习主题，不把文档片段发到外部；
+        # 抽取正文时也只使用已校验过的网页 URL。
         def public_tool(raw):
             async def invoke():
                 reserve()
-                # Search inputs are fixed by the service; private excerpts cannot enter the payload.
+                # 公开工具的查询参数由服务端固定，文档片段不会进入外部请求。
                 if raw.name=='tavily_extract':
                     urls = [source.url for source in collector.sources if source.kind=='web'][:3]
                     if not urls:
@@ -143,7 +167,7 @@ class RagService:
                 self.generator.guard.check([source.model_dump() for source in collector.sources])
                 return collector.context()
             return StructuredTool.from_function(coroutine=invoke,name=raw.name,description=raw.description)
-        # A failed private retry can cancel sibling web calls in the agent's parallel batch.
+        # 私有重试失败可能取消同一批并行联网调用，因此只在文档“不足”时加入重试工具。
         tools = [public_tool(raw) for raw in build_tavily_tools(self.settings)]
         if reason == 'document_insufficient':
             tools.insert(0,StructuredTool.from_function(coroutine=retry_document,
@@ -158,6 +182,7 @@ class RagService:
                 if prepared.status!='insufficient':
                     return {'jump_to':'end'}
 
+        # Agent 只负责补资料，不负责出题；工具调用和模型调用都有次数上限。
         agent = create_agent(model=self.model,tools=tools,system_prompt=(
             '你负责补充学习资料，不出题。已先检索指定私有文档，但材料不够。优先使用 tavily_search_deep 补充公开资料。'
             '公开工具无参数，其查询由服务固定；不要将文档片段发送到公开搜索。必要时可重新检索指定文档。'
@@ -165,6 +190,7 @@ class RagService:
             middleware=[stop_when_ready,ToolCallLimitMiddleware(run_limit=max(1,self.settings.knowledge_max_tool_calls-calls),exit_behavior='error'),
                         ModelCallLimitMiddleware(run_limit=5,exit_behavior='error')])
         await agent.ainvoke({'messages':[{'role':'user','content':json.dumps({'topic':topic,'material':collector.context()},ensure_ascii=False)}]},config={'recursion_limit':20})
+        # 流程结束再审核一次，覆盖“Agent 没有触发提前结束”的情况。
         prepared = prepared or await self.assessor._assess(request,collector,variables,False)
         if prepared.status=='insufficient':
             return RagPreparation(None,generation_info(doc,reason='web_insufficient'))

@@ -1,3 +1,9 @@
+/**
+ * 题库页：搜索、筛选、继续学习或查看报告。
+ * 登录用户以云端列表为主，本机仅补充“未完成进度”和“待同步报告”；
+ * 游客完全使用本机会话。
+ */
+
 import { useEffect, useRef, useState } from 'react'
 import Taro, { useDidHide } from '@tarojs/taro'
 import { Input, Text, View } from '@tarojs/components'
@@ -14,19 +20,23 @@ import { useAuthStore } from '../../auth'
 import { sessionAccess } from '../../services/sessions'
 import { learningStore, useLearningStore } from '../../storage'
 
+// 搜索/筛选变化会触发 useCloudHistory 重新加载；opening 表示正在打开某一行。
 export default function Library() {
   const { saved } = useLearningStore(); const auth = useAuthStore(); const userId = auth.user?.id || null
   const [search, setSearch] = useState(''); const [filter, setFilter] = useState<HistoryStatus>('all')
   const history = useCloudHistory({ search, status: filter }); const [opening, setOpening] = useState(''); const [openError, setOpenError] = useState('')
   const openAttempt = useRef(0); const currentRequest = useRef<{ cancel(): void } | null>(null)
+  // 打开行时可能先去云端取详情；离开页面或切账号要能取消。
   function stopOpening() { openAttempt.current++; currentRequest.current?.cancel(); currentRequest.current = null; setOpening('') }
   useEffect(() => { setSearch(''); setFilter('all'); setOpening(''); setOpenError(''); return stopOpening }, [userId])
   useDidHide(stopOpening)
   const sessions = saved.sessions; const completed = sessions.filter(s => s.status === 'completed').length
   const local = sessions.map(session => ({ ...localHistoryItem(session), local: session })).filter(row => row.title.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()) && (filter === 'all' || (filter === 'completed' ? row.status === 'completed' : row.status !== 'completed')))
+  // 云端请求失败时 offline=true，本机所有会话都作为兜底展示。
   const combined = combineHistory(history.items, sessions, { search, status: filter }, !!history.error)
   const rows = userId ? combined.rows : local; const deviceRows = userId ? combined.deviceRows : []
   function clear() { setSearch(''); setFilter('all') }
+  // 已完成直接进报告；未完成则读取会话，必要时把 not-started 标成 in-progress 再进答题页。
   async function open(row: HistoryRow) {
     if (opening) return
     if (row.status === 'completed') { void goReport(row.quiz_id, 'library'); return }

@@ -1,7 +1,13 @@
+/**
+ * H5 文件选择器。
+ * 隐藏原生 input，用按钮触发；选择后清空 value，保证同一文件可以再次选择。
+ */
+
 import { useRef } from 'react'
 import { Btn } from './common'
 import type { DocumentPickerProps } from './DocumentPicker'
 
+// onError 在 H5 下用不到：浏览器选择器本身不会返回可展示的错误。
 export default function DocumentPicker({ disabled, onSelect }: DocumentPickerProps) {
   const input = useRef<HTMLInputElement>(null)
   return <>

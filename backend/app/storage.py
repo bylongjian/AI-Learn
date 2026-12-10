@@ -1,4 +1,10 @@
-"""MySQL persistence. Pools connect lazily; AI generation never holds a transaction."""
+"""MySQL 持久化层。
+
+连接池懒加载；普通查询不开启事务，只有“读-判断-写”必须原子时才用事务。
+所有数据库异常统一收敛成 50303，路由层不需要理解 aiomysql 的错误类型。
+AI 生成过程绝不持有数据库事务：模型可能要几十秒，不能占着连接。
+"""
+
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import timezone
@@ -17,16 +23,23 @@ from app.services.scoring import score_answers
 
 
 def unavailable() -> AppError:
+    """统一的“云端存储不可用”错误。"""
+
     return AppError(50303, "云端存储暂时不可用，请稍后重试", 503)
 
 
 class Database:
+    """连接池与事务上下文管理器。"""
+
     def __init__(self, settings: Settings):
         self.settings = settings
         self._pool = None
         self._lock = asyncio.Lock()
 
     async def pool(self):
+        """懒创建连接池；并发首次调用用锁串行化，避免建多个池。"""
+
+        # 时间统一设为 UTC，避免服务器时区不同导致创建时间/截止时间错位。
         if not self.settings.mysql_user or not self.settings.mysql_database:
             raise unavailable()
         async with self._lock:
@@ -43,8 +56,11 @@ class Database:
 
     @asynccontextmanager
     async def connection(self, *, transaction=False):
+        """借出一个连接；transaction=True 时自动 begin/commit/rollback。"""
+
         try:
             pool = await self.pool()
+            # 获取连接最多等 10 秒，池耗尽时快速失败而不是把请求挂死。
             async with asyncio.timeout(10):
                 async with pool.acquire() as conn:
                     if transaction:
@@ -54,12 +70,11 @@ class Database:
                         if transaction:
                             await conn.commit()
                     except BaseException:
+                        # 回滚是尽力而为：回滚本身失败时关闭连接，保留原始异常/取消。
                         if transaction and not conn.closed:
                             try:
                                 await conn.rollback()
                             except BaseException:
-                                # Rollback is best-effort cleanup. Preserve the original
-                                # failure/cancellation and discard this unusable connection.
                                 conn.close()
                         raise
         except (aiomysql.Error, OSError, TimeoutError) as exc:
@@ -74,16 +89,19 @@ class Database:
 
 
 async def initialize_schema(database: Database):
+    """执行建表脚本，并为旧版本数据库补齐新增的列/索引。"""
+
+    # 建表脚本按分号切分；IF NOT EXISTS 的“已存在”警告在 MySQL 里很吵，先过滤掉。
+    # 建表不会升级旧表，所以下面用 information_schema 做轻量迁移。
     sql = (Path(__file__).resolve().parent.parent / "sql" / "001_users.sql").read_text(encoding="utf-8")
     async with database.connection() as conn:
         async with conn.cursor() as cursor:
             for statement in sql.split(";"):
                 if statement.strip():
-                    # MySQL reports normal IF NOT EXISTS no-ops as warnings.
                     with warnings.catch_warnings():
                         warnings.filterwarnings("ignore", message="Table '.*' already exists", category=aiomysql.Warning)
                         await cursor.execute(statement)
-            # CREATE IF NOT EXISTS does not upgrade tables from an earlier release.
+            # 只补缺失的结构：老库加索引、加 reference/generation 列；新库跳过。
             await cursor.execute("""SELECT INDEX_NAME FROM information_schema.STATISTICS
                 WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='answer_records'
                 AND COLUMN_NAME='user_id' AND SEQ_IN_INDEX=1 LIMIT 1""")
@@ -105,28 +123,38 @@ async def initialize_schema(database: Database):
 
 
 def utc(value):
+    """把数据库里的 naive UTC 时间转成前端使用的 ISO 8601（带 Z）。"""
     return value.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def dump(value):
+    """紧凑 JSON 序列化，保留中文，减小存储体积。"""
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def selections(records):
+    """把作答记录规范化成可比较的 (题目, 排序后的选项) 列表，用于幂等判断。"""
     return sorted((r["question_id"], sorted(r["selected_answers"])) for r in records)
 
 
 def canonical_records(payload: ReportRequest):
+    """以服务端题目答案为准重新计算 is_correct，不信任客户端传值。"""
+
     questions = {q.id: q for q in payload.questions}
     return [{**r.model_dump(), "is_correct": set(r.selected_answers) == set(questions[r.question_id].answer)}
             for r in payload.answer_records]
 
 
 class UserRepository:
+    """用户、题库、作答记录与报告的读写。"""
+
     def __init__(self, database: Database):
         self.database = database
 
     async def upsert_user(self, openid: str):
+        """按 openid 幂等创建用户；已存在时取回原 id。"""
+
+        # LAST_INSERT_ID(id) 让重复插入也能拿到已有主键。
         async with self.database.connection() as conn:
             async with conn.cursor() as cursor:
                 await cursor.execute("INSERT INTO users (openid) VALUES (%s) ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id)", (openid,))
@@ -134,6 +162,10 @@ class UserRepository:
         return await self.get_profile(user_id)
 
     async def get_profile(self, user_id: str):
+        """读取个人资料与聚合统计（关卡数、答对题数、平均正确率）。"""
+
+        # 左连接聚合：没有作答记录的新用户也会返回一行，统计值为 0。
+        # 平均正确率按四舍五入取整；没有作答时为 None，前端显示占位符。
         async with self.database.connection() as conn:
             async with conn.cursor(aiomysql.DictCursor) as cursor:
                 await cursor.execute("""SELECT u.id,u.openid,u.nickname,u.avatar_url,u.total_xp,
@@ -152,12 +184,16 @@ class UserRepository:
                 "is_test": row["openid"].startswith("dev:")}
 
     async def update_profile(self, user_id: str, nickname: str, avatar_url: str):
+        """更新昵称/头像并返回最新资料。"""
         async with self.database.connection() as conn:
             async with conn.cursor() as cursor:
                 await cursor.execute("UPDATE users SET nickname=%s, avatar_url=%s WHERE id=%s", (nickname, avatar_url, user_id))
         return await self.get_profile(user_id)
 
     async def save_quiz(self, user_id: str, quiz: Quiz):
+        """保存题库；文档出题时先锁定并确认文档仍处于 ready。"""
+
+        # FOR UPDATE 防止“文档刚被删除/清理，题库却保存成功”的竞态。
         async with self.database.connection(transaction=True) as conn:
             async with conn.cursor() as cursor:
                 if quiz.generation is not None:
@@ -171,6 +207,8 @@ class UserRepository:
                             dump(quiz.generation.model_dump()) if quiz.generation else None))
 
     async def get_quiz(self, user_id: str, quiz_id: str):
+        """读取题库详情、作答记录与报告；用户只能访问自己的数据。"""
+
         async with self.database.connection() as conn:
             async with conn.cursor(aiomysql.DictCursor) as cursor:
                 await cursor.execute("""SELECT q.*,a.records,r.report FROM quiz_sessions q
@@ -187,13 +225,16 @@ class UserRepository:
                 "report": json.loads(row["report"]) if row["report"] else None, "created_at": utc(row["created_at"])}
 
     async def list_quizzes(self, user_id: str, page: int, page_size: int, search: str, status: str):
-        # Escape LIKE metacharacters so search is a literal title substring.
+        """分页搜索题库，并返回全量/未完成/已完成三个计数。"""
+
+        # 转义 LIKE 通配符，让搜索按“字面子串”匹配，而不是把 %/_ 当通配符。
         search_pattern = "%" + search.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
         where = "q.user_id=%s AND q.title LIKE %s ESCAPE '!'"
         parameters = (user_id, search_pattern)
         join = "FROM quiz_sessions q LEFT JOIN answer_records a ON a.quiz_id=q.quiz_id"
         async with self.database.connection() as conn:
             async with conn.cursor(aiomysql.DictCursor) as cursor:
+                # 先在不加状态过滤的条件下算三个计数，再为当前筛选追加条件。
                 await cursor.execute(f"SELECT COUNT(*) AS all_count,COUNT(a.quiz_id) AS completed {join} WHERE {where}", parameters)
                 counts = await cursor.fetchone()
                 all_count, completed = int(counts["all_count"]), int(counts["completed"])
@@ -210,6 +251,8 @@ class UserRepository:
         return {"items": items, "total": totals[status], "page": page, "page_size": page_size, "totals": totals}
 
     async def save_result(self, user_id: str, payload: ReportRequest, report: Report):
+        """在事务里保存作答、报告并累加 XP；重复提交保持幂等。"""
+
         records = canonical_records(payload)
         score = score_answers(payload)
         async with self.database.connection(transaction=True) as conn:
@@ -219,6 +262,8 @@ class UserRepository:
                     raise AppError(40401, "未找到该练习", 404)
                 await cursor.execute("SELECT a.records,r.report FROM answer_records a JOIN reports r ON r.quiz_id=a.quiz_id WHERE a.quiz_id=%s", (payload.quiz_id,))
                 previous = await cursor.fetchone()
+                # 已经提交过：选项完全一致就返回旧报告（网络重试）；不一致说明客户端状态过期。
+                # 这样既保证幂等，又不会让用户改答案重复刷 XP。
                 if previous:
                     if selections(json.loads(previous["records"])) != selections(records):
                         raise AppError(40901, "该练习已提交，请查看已保存的报告", 409)

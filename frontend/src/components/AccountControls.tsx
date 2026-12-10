@@ -1,8 +1,14 @@
+/**
+ * 登录/登出入口。
+ * 本地开发时显示测试账号 A/B；小程序游客可以微信登录；已登录可以切回游客。
+ */
+
 import { Text, View } from '@tarojs/components'
 import { authStore, useAuthStore } from '../auth'
 import { localDevLogin } from '../services/client'
 import { Btn } from './common'
 
+// 错误由 auth store 的快照统一展示，这里只负责触发登录动作。
 export default function AccountControls() {
   const auth = useAuthStore(); const busy = auth.phase === 'loading'
   async function login(account?: 'a' | 'b') {

@@ -1,3 +1,8 @@
+/**
+ * 我的页面：账号信息、累计统计、最近报告与知识库入口。
+ * 登录用户展示云端统计；游客展示本机汇总。
+ */
+
 import { useState } from 'react'
 import Taro, { useDidHide, useDidShow } from '@tarojs/taro'
 import { Image, Input, Text, View } from '@tarojs/components'
@@ -13,10 +18,12 @@ import { useLearningStore } from '../../storage'
 import { authStore, useAuthStore } from '../../auth'
 import { api } from '../../services/client'
 
+// 每次显示都刷新一次资料，保证 XP/关卡数是最新的。
 export default function Profile() {
   const { saved, storageFailed } = useLearningStore(); const localStats = getProfileStats(saved.sessions)
   const auth = useAuthStore(); const user = auth.user
   const history = useCloudHistory({ status: 'completed' })
+  // 登录用户用云端统计；游客用本机已完成会话的汇总。
   const stats = user ? { xp: user.total_xp, completed: user.quiz_count, accuracy: user.average_accuracy } : localStats
   const [editing, setEditing] = useState(false); const [nickname, setNickname] = useState(''); const [error, setError] = useState(''); const [saving, setSaving] = useState(false)
   const [editingUser, setEditingUser] = useState('')
@@ -25,6 +32,7 @@ export default function Profile() {
   function validateName(value: string) {
     return !value.trim() ? '请输入昵称。' : Array.from(value.trim()).length > 100 ? '昵称最多 100 字。' : /[\u0000-\u001f\u007f]/.test(value) ? '昵称不能包含换行或控制字符。' : ''
   }
+  // 保存前再次核对账号：编辑弹层打开后可能已经切换账号。
   async function saveName() {
     const invalid = validateName(nickname); setError(invalid)
     const identity = authStore.credentials()
@@ -37,6 +45,7 @@ export default function Profile() {
     } catch (failure) { setError(failure instanceof Error ? failure.message : '保存失败，请重试。') }
     finally { setSaving(false) }
   }
+  // 只有弹层对应的用户仍是当前用户时才渲染，防止把昵称改到别人账号。
   const overlay = editing && editingUser === user?.id && <View className='screen-overlay'><View className='screen-dialog'>
     <View className='dialog-title'>修改昵称</View><View className='field-label'>昵称</View>
     <Input className='nickname-input' ariaLabel='昵称' value={nickname} maxlength={100} focus onInput={event => { setNickname(event.detail.value); if (error) setError(validateName(event.detail.value)) }} onBlur={() => setError(validateName(nickname))} />
@@ -44,6 +53,7 @@ export default function Profile() {
     <Btn disabled={saving} onClick={() => { void saveName() }}>{saving ? '正在保存…' : '保存昵称'}</Btn>
     <Btn className='secondary' disabled={saving} onClick={() => setEditing(false)}>取消</Btn>
   </View></View>
+  // 游客只取本机最近三条已完成记录。
   const recent = saved.sessions.filter(s => s.status === 'completed').sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 3)
   const cloud = combineHistory(history.items, saved.sessions, { status: 'completed' }, !!history.error)
   const reportRows = user ? cloud.rows : recent.map(local => ({ ...localHistoryItem(local), local }))
